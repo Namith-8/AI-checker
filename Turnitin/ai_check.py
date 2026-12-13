@@ -444,6 +444,46 @@ class EnsembleDetector:
         return probs
 
 
+FULL_MODE_MIN_GB = 6.0   # classifier (~2 GB) + Binoculars (~2 GB) + headroom
+
+
+def available_memory_gb() -> float | None:
+    """Memory this process may use: the container limit if any, else physical RAM."""
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(f).read_text().strip()
+            if raw.isdigit() and int(raw) < 1 << 50:
+                return int(raw) / 2**30
+        except OSError:
+            pass
+    try:
+        import os
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (AttributeError, ValueError, OSError):
+        pass
+    try:  # Windows
+        import ctypes
+
+        class MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        m = MemStatus()
+        m.dwLength = ctypes.sizeof(MemStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return m.ullTotalPhys / 2**30
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def full_mode_supported() -> bool:
+    gb = available_memory_gb()
+    return gb is None or gb >= FULL_MODE_MIN_GB
+
+
 @lru_cache(maxsize=2)
 def load_detector(use_binoculars: bool = True) -> EnsembleDetector:
     return EnsembleDetector(use_binoculars)
@@ -647,7 +687,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print("Loading detectors (first run downloads ~3.5 GB of models)...", file=sys.stderr)
-    detector = load_detector(not args.no_binoculars)
+    use_bino = not args.no_binoculars and full_mode_supported()
+    if not args.no_binoculars and not use_bino:
+        print(f"Less than {FULL_MODE_MIN_GB:.0f} GB of memory: using classifier-only mode.", file=sys.stderr)
+    detector = load_detector(use_bino)
 
     def progress(done: int, total: int) -> None:
         if not args.json:

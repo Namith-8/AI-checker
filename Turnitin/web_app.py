@@ -15,11 +15,13 @@ from ai_check import (
     DISCLAIMER,
     MIN_QUALIFYING_WORDS,
     SENTENCE_THRESHOLD,
+    FULL_MODE_MIN_GB,
     EnsembleDetector,
     Report,
     _txt_paragraphs,
     analyze_paragraphs,
     extract_uploaded_paragraphs,
+    full_mode_supported,
 )
 from report_html import render_html
 
@@ -51,9 +53,13 @@ st.caption("A Turnitin-style AI writing check that runs entirely on this compute
 
 with st.sidebar:
     st.header("Settings")
-    use_bino = st.toggle("Binoculars zero-shot detector", value=True,
+    full_ok = full_mode_supported()
+    use_bino = st.toggle("Binoculars zero-shot detector", value=full_ok, disabled=not full_ok,
                          help="Adds a perplexity-based detector that generalizes to new AI models. "
                               "Turn off for ~40% faster checks.")
+    if not full_ok:
+        st.caption(f"This server has under {FULL_MODE_MIN_GB:.0f} GB of memory, so the faster "
+                   "classifier-only mode is used.")
     default_thr = float(SENTENCE_THRESHOLD if use_bino else CLF_ONLY_THRESHOLD)
     threshold = st.slider("Sentence flag threshold", 0.05, 0.99, default_thr, 0.01, key=f"thr_{use_bino}",
                           help="Calibrated default keeps false positives on human text near 1%. "
@@ -82,7 +88,7 @@ with tab_text:
         key = hashlib.sha256(pasted.encode()).hexdigest()
 
 if paragraphs is not None:
-    with st.spinner("Loading detectors (the first run downloads ~3.5 GB of models)..."):
+    with st.spinner("Loading detectors (the first run downloads the models, up to ~3.5 GB)..."):
         detector = get_detector(use_bino)
     bar = st.progress(0.0, text="Scoring...")
     report = analyze_paragraphs(paragraphs, detector, source, threshold=threshold,
