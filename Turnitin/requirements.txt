@@ -1,7 +1,12 @@
 pypdf>=4.0
 python-docx>=1.1
-requests>=2.31
 streamlit>=1.68
-# Local backend only (large download: torch ~200 MB CPU build, model ~500 MB on first run)
-transformers>=4.40
+numpy>=1.26
+safetensors>=0.4
+huggingface_hub>=0.24
+transformers>=4.44
 torch>=2.2
+# First run downloads ~3.5 GB of models into the Hugging Face cache:
+#   desklib/ai-text-detector-academic-v1.01 (1.7 GB), Qwen/Qwen2.5-0.5B + -Instruct (2 x 0.9 GB)
+# With an NVIDIA GPU, install the CUDA build of torch for a ~10-20x speed-up:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu126
