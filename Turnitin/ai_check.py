@@ -4,6 +4,7 @@ Usage:
     python ai_check.py essay.docx                     # free local model (default)
     python ai_check.py paper.pdf --backend gptzero    # GPTZero API (needs GPTZERO_API_KEY)
     python ai_check.py notes.txt --chunk-words 250 --json
+    python -m streamlit run web_app.py                 # local browser interface
 
 The result is an ESTIMATE from a statistical classifier. AI detectors (Turnitin's
 included) give false positives, and this number will not match Turnitin's.
@@ -16,7 +17,9 @@ import os
 import re
 import sys
 from dataclasses import dataclass, asdict
+from io import BytesIO
 from pathlib import Path
+from typing import Protocol
 
 DISCLAIMER = (
     "NOTE: This is an estimate from an automated detector, not proof. AI detectors, "
@@ -28,25 +31,34 @@ DISCLAIMER = (
 # --------------------------------------------------------------------------- #
 # Text extraction
 # --------------------------------------------------------------------------- #
-def extract_text(path: Path) -> str:
-    ext = path.suffix.lower()
+def _extract_text(ext: str, source: Path | BytesIO) -> str:
     if ext == ".txt":
-        return path.read_text(encoding="utf-8", errors="replace")
+        if isinstance(source, Path):
+            return source.read_text(encoding="utf-8", errors="replace")
+        return source.read().decode("utf-8", errors="replace")
     if ext == ".pdf":
         from pypdf import PdfReader
 
-        reader = PdfReader(str(path))
+        reader = PdfReader(str(source) if isinstance(source, Path) else source)
         return "\n\n".join((page.extract_text() or "") for page in reader.pages)
     if ext == ".docx":
         import docx  # python-docx
 
-        d = docx.Document(str(path))
+        d = docx.Document(str(source) if isinstance(source, Path) else source)
         parts = [p.text for p in d.paragraphs]
         for table in d.tables:
             for row in table.rows:
                 parts.append(" | ".join(cell.text for cell in row.cells))
         return "\n\n".join(parts)
     raise ValueError(f"Unsupported file type '{ext}'. Use .pdf, .docx or .txt")
+
+
+def extract_text(path: Path) -> str:
+    return _extract_text(path.suffix.lower(), path)
+
+
+def extract_uploaded_text(filename: str, content: bytes) -> str:
+    return _extract_text(Path(filename).suffix.lower(), BytesIO(content))
 
 
 # --------------------------------------------------------------------------- #
@@ -176,6 +188,28 @@ class ChunkResult:
     ai_prob: float
     preview: str
     label: str | None = None
+    text: str = ""
+
+
+class ScoringBackend(Protocol):
+    def score(self, text: str) -> float: ...
+
+
+def score_chunks(chunks: list[str], backend: ScoringBackend) -> list[ChunkResult]:
+    results: list[ChunkResult] = []
+    for i, chunk in enumerate(chunks, 1):
+        probability = backend.score(chunk)
+        results.append(
+            ChunkResult(
+                i,
+                len(chunk.split()),
+                probability,
+                chunk[:70].replace("\n", " "),
+                getattr(backend, "last_class", None),
+                chunk,
+            )
+        )
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -212,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  scoring chunk {i}/{len(chunks)}...", end="\r", file=sys.stderr)
         p = backend.score(chunk)
         results.append(ChunkResult(i, len(chunk.split()), p, chunk[:70].replace("\n", " "),
-                                   getattr(backend, "last_class", None)))
+                                   getattr(backend, "last_class", None), chunk))
 
     total_words = sum(r.words for r in results)
     weighted = sum(r.ai_prob * r.words for r in results) / total_words
