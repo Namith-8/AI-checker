@@ -196,3 +196,6 @@ else:
                 threshold,
                 analysis["chunk_words"],
             )
+
+st.divider()
+st.caption("Made by Namith Chandrashekar")
