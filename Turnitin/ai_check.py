@@ -56,7 +56,7 @@ LOW_SCORE_CUTOFF = 20           # Turnitin shows 1-19% as "*%"
 WINDOW_WORDS = 150              # target words per scoring window
 WINDOW_MAX_SENTENCES = 12
 WINDOW_STRIDE = 4               # a new window starts every N sentences (~2 windows per sentence)
-SENTENCE_THRESHOLD = 0.85       # flag a sentence when calibrated P(AI) >= this (see calibrate.py)
+SENTENCE_THRESHOLD = 0.85       # "thorough" mode: flag a sentence when calibrated P(AI) >= this
 
 CLASSIFIER_MODEL = "desklib/ai-text-detector-academic-v1.01"
 
@@ -64,6 +64,13 @@ CLASSIFIER_MODEL = "desklib/ai-text-detector-academic-v1.01"
 # 2026 benchmark texts (5-fold cross-validated).
 CALIB_B0 = -4.6090
 CALIB_B1 = 0.6841
+
+# Default "fast" mode: RoBERTa-base detector, ~5x faster, same calibration method.
+# At 0.80: 1.0% of human passages flagged, 33.6% of AI passages detected (5-fold CV).
+FAST_MODEL = "fakespot-ai/roberta-base-ai-text-detection-v1"
+FAST_B0 = -1.0945
+FAST_B1 = 0.4052
+FAST_THRESHOLD = 0.80
 
 
 # ============================================================================
@@ -430,33 +437,73 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, x))))
 
 
-class CalibratedDetector:
-    """The classifier with a calibrated probability: P(AI) = sigmoid(B0 + B1 * logit).
+class FastClassifier:
+    """fakespot-ai/roberta-base-ai-text-detection-v1: RoBERTa-base (125M), ~5x faster
+    than the DeBERTa-large model. Returns logit(AI) - logit(Human)."""
 
-    The raw model is badly over-confident on formal human writing (at its own 0.5
-    cut-off it flagged 62% of human arXiv/Wikipedia/PubMed texts in our benchmark),
-    so its logit is re-mapped with constants fitted by calibrate.py.
+    def __init__(self, model_name: str = FAST_MODEL, max_len: int = 320, batch_size: int = 16):
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        self.torch = torch
+        self.device = _pick_device(torch)
+        path = _model_path(model_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(path)
+        self.model = AutoModelForSequenceClassification.from_pretrained(path).to(self.device).eval()
+        labels = {v.lower(): int(k) for k, v in self.model.config.id2label.items()}
+        self.ai, self.human = labels["ai"], labels["human"]
+        self.max_len = max_len
+        self.batch_size = batch_size
+
+    def logits(self, texts: Sequence[str]) -> list[float]:
+        torch = self.torch
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+        out = [0.0] * len(texts)
+        with torch.inference_mode():
+            for s in range(0, len(order), self.batch_size):
+                idx = order[s:s + self.batch_size]
+                enc = self.tokenizer([" ".join(texts[i].split()) for i in idx], padding=True, truncation=True,
+                                     max_length=self.max_len, return_tensors="pt").to(self.device)
+                z = self.model(**enc).logits.float()
+                for i, v in zip(idx, (z[:, self.ai] - z[:, self.human]).tolist()):
+                    out[i] = float(v)
+        return out
+
+
+# mode -> (classifier class, calibration B0, B1, sentence threshold)
+MODES = {
+    "fast": (FastClassifier, FAST_B0, FAST_B1, FAST_THRESHOLD),
+    "thorough": (DesklibClassifier, CALIB_B0, CALIB_B1, SENTENCE_THRESHOLD),
+}
+
+
+class CalibratedDetector:
+    """A classifier with a calibrated probability: P(AI) = sigmoid(B0 + B1 * logit).
+
+    Raw detector outputs are badly over-confident on formal human writing (the
+    DeBERTa model flagged 62% of human arXiv/Wikipedia/PubMed texts at its own 0.5
+    cut-off), so each logit is re-mapped with constants fitted by calibrate.py.
     """
 
-    threshold = SENTENCE_THRESHOLD
-
-    def __init__(self):
-        self.classifier = DesklibClassifier()
+    def __init__(self, mode: str = "fast"):
+        cls, self.b0, self.b1, self.threshold = MODES[mode]
+        self.mode = mode
+        self.classifier = cls()
 
     def probabilities(self, texts: Sequence[str], progress: Callable[[int, int], None] | None = None,
                       chunk: int = 16) -> list[float]:
         probs: list[float] = []
         for s in range(0, len(texts), chunk):
             logits = self.classifier.logits(list(texts[s:s + chunk]))
-            probs += [_sigmoid(CALIB_B0 + CALIB_B1 * z) for z in logits]
+            probs += [_sigmoid(self.b0 + self.b1 * z) for z in logits]
             if progress:
                 progress(min(s + chunk, len(texts)), len(texts))
         return probs
 
 
-@lru_cache(maxsize=1)
-def load_detector() -> CalibratedDetector:
-    return CalibratedDetector()
+@lru_cache(maxsize=2)
+def load_detector(mode: str = "fast") -> CalibratedDetector:
+    return CalibratedDetector(mode)
 
 
 # ============================================================================
@@ -638,6 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("file", type=Path, help="Path to a .pdf, .docx or .txt file")
     ap.add_argument("--threshold", type=float, default=None,
                     help="Flag a sentence when P(AI) >= this (default: the calibrated value)")
+    ap.add_argument("--thorough", action="store_true",
+                    help="Use the larger DeBERTa model: more accurate, ~5x slower")
     ap.add_argument("--json", action="store_true", help="Print the full result as JSON")
     ap.add_argument("--html", type=Path, help="Also write a highlighted HTML report here")
     ap.add_argument("-v", "--verbose", action="store_true", help="Show every sentence, not only flagged ones")
@@ -655,8 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not read the file: {e}", file=sys.stderr)
         return 2
 
-    print("Loading detectors (first run downloads the 1.7 GB model)...", file=sys.stderr)
-    detector = load_detector()
+    print("Loading the detector (the first run downloads the model)...", file=sys.stderr)
+    detector = load_detector("thorough" if args.thorough else "fast")
 
     def progress(done: int, total: int) -> None:
         if not args.json:

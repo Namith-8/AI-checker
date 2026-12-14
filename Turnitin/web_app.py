@@ -13,7 +13,7 @@ import streamlit.components.v1 as components
 from ai_check import (
     DISCLAIMER,
     MIN_QUALIFYING_WORDS,
-    SENTENCE_THRESHOLD,
+    MODES,
     CalibratedDetector,
     Report,
     _txt_paragraphs,
@@ -26,8 +26,8 @@ MAX_FILE_SIZE_MB = 20
 
 
 @st.cache_resource(show_spinner=False)
-def get_detector() -> CalibratedDetector:
-    return CalibratedDetector()
+def get_detector(mode: str) -> CalibratedDetector:
+    return CalibratedDetector(mode)
 
 
 def _csv_safe(text: str) -> str:
@@ -51,7 +51,11 @@ st.caption("A Turnitin-style AI writing check. Detection runs on this app's own 
 
 with st.sidebar:
     st.header("Settings")
-    threshold = st.slider("Sentence flag threshold", 0.05, 0.99, float(SENTENCE_THRESHOLD), 0.01,
+    mode = st.radio("Detector", ["fast", "thorough"], horizontal=True,
+                    format_func={"fast": "Fast", "thorough": "Thorough"}.get,
+                    help="Fast: RoBERTa-base, ~5x quicker. Thorough: DeBERTa-v3-large, more accurate on "
+                         "borderline text but much slower (the first Thorough check also loads a 1.7 GB model).")
+    threshold = st.slider("Sentence flag threshold", 0.05, 0.99, float(MODES[mode][3]), 0.01, key=f"thr_{mode}",
                           help="The calibrated default keeps false positives on human writing low. "
                                "Lower = catches more AI, but flags more human writing.")
     st.divider()
@@ -78,8 +82,8 @@ with tab_text:
         key = hashlib.sha256(pasted.encode()).hexdigest()
 
 if paragraphs is not None:
-    with st.spinner("Loading the detector (the first run downloads a 1.7 GB model)..."):
-        detector = get_detector()
+    with st.spinner("Loading the detector (only slow the first time)..."):
+        detector = get_detector(mode)
     bar = st.progress(0.0, text="Scoring...")
     report = analyze_paragraphs(paragraphs, detector, source, threshold=threshold,
                                 progress=lambda d, t: bar.progress(d / t, text=f"Scoring window {d} of {t}"))
