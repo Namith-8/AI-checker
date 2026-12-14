@@ -1,5 +1,7 @@
 # AI Writing Checker
 
+**[▶ Live demo: ai-checker-docs.streamlit.app](https://ai-checker-docs.streamlit.app/)**
+
 A Turnitin-style detector for AI-generated writing that runs entirely on your own machine.
 Upload an essay (PDF, DOCX or TXT) or paste text. You get an overall AI score and a highlighted
 report that shows which sentences read as AI-generated.
