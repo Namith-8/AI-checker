@@ -8,3 +8,5 @@ __pycache__/
 .streamlit/secrets.toml
 .vscode/
 .idea/
+Turnitin/calibration/
+*.html

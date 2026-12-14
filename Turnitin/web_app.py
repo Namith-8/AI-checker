@@ -1,201 +1,116 @@
+"""Turnitin-style AI writing checker - local web interface.
+
+    python -m streamlit run web_app.py
+"""
 import csv
 import hashlib
 import io
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 from ai_check import (
-    ChunkResult,
-    LocalHFBackend,
-    chunk_text,
-    extract_uploaded_text,
-    score_chunks,
+    DISCLAIMER,
+    MIN_QUALIFYING_WORDS,
+    SENTENCE_THRESHOLD,
+    CalibratedDetector,
+    Report,
+    _txt_paragraphs,
+    analyze_paragraphs,
+    extract_uploaded_paragraphs,
 )
+from report_html import render_html
 
-MODEL_NAME = "Hello-SimpleAI/chatgpt-detector-roberta"
 MAX_FILE_SIZE_MB = 20
-DEFAULT_CHUNK_WORDS = 300
 
 
 @st.cache_resource(show_spinner=False)
-def load_detector(model_name: str) -> LocalHFBackend:
-    return LocalHFBackend(model_name)
+def get_detector() -> CalibratedDetector:
+    return CalibratedDetector()
 
 
-def _csv_safe_text(text: str) -> str:
-    if text.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + text
-    return text
+def _csv_safe(text: str) -> str:
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
 
 
-def show_report(
-    filename: str,
-    results: list[ChunkResult],
-    threshold: float,
-    chunk_words: int,
-) -> None:
-    total_words = sum(result.words for result in results)
-    if total_words == 0:
-        st.warning("No words were available to analyze.")
-        return
-
-    overall_score = sum(result.ai_prob * result.words for result in results) / total_words
-    flagged = [result for result in results if result.ai_prob >= threshold]
-    flagged_words = sum(result.words for result in flagged)
-    flagged_percentage = flagged_words / total_words * 100
-
-    st.header("Analysis summary")
-    score_column, flagged_column, words_column = st.columns(3)
-    score_column.metric("Overall AI-like signal", f"{overall_score * 100:.1f}%")
-    flagged_column.metric("Flagged segments", f"{len(flagged)} / {len(results)}")
-    words_column.metric("Words in flagged segments", f"{flagged_percentage:.1f}%")
-    st.caption(
-        "The overall score is a word-weighted average of this model's signals. "
-        "It is not the percentage of the document written by AI."
-    )
-
-    st.subheader("Segment-by-segment report")
-    st.dataframe(
-        [
-            {
-                "Segment": result.index,
-                "Words": result.words,
-                "AI-like signal": f"{result.ai_prob * 100:.1f}%",
-                "Assessment": "Flagged for review" if result.ai_prob >= threshold else "Below threshold",
-            }
-            for result in results
-        ],
-        hide_index=True,
-        width="stretch",
-    )
-
-    st.markdown("#### Text and detection signals")
-    for result in results:
-        assessment = "Flagged for review" if result.ai_prob >= threshold else "Below threshold"
-        with st.expander(
-            f"Segment {result.index} — {result.ai_prob * 100:.1f}% AI-like signal · {assessment}"
-        ):
-            st.text(result.text)
-            st.caption(f"{result.words} words · {assessment}")
-
-    report = io.StringIO()
-    writer = csv.writer(report)
-    writer.writerow(["Segment", "AI-like signal (%)", "Words", "Assessment", "Text"])
-    for result in results:
-        writer.writerow(
-            [
-                result.index,
-                round(result.ai_prob * 100, 1),
-                result.words,
-                "Flagged for review" if result.ai_prob >= threshold else "Below threshold",
-                _csv_safe_text(result.text),
-            ]
-        )
-
-    st.download_button(
-        "Download detailed CSV report",
-        data=report.getvalue().encode("utf-8-sig"),
-        file_name=f"{Path(filename).stem}_analysis.csv",
-        mime="text/csv",
-        width="stretch",
-    )
-    st.caption(f"Analyzed in segments of about {chunk_words} words using {MODEL_NAME}.")
+def sentence_csv(report: Report) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Paragraph", "Sentence", "Words", "Qualifying", "P(AI) %", "Flagged"])
+    for s in report.sentences:
+        w.writerow([s.paragraph + 1, _csv_safe(s.text), s.words, s.qualifying,
+                    "" if s.ai_prob is None else round(s.ai_prob * 100, 1), s.flagged])
+    return buf.getvalue().encode("utf-8-sig")
 
 
-st.set_page_config(page_title="AI Content Analyzer", page_icon="🔍", layout="wide")
-st.title("AI Content Analyzer")
-st.write("Upload a document to review its text segment by segment.")
-st.warning(
-    "Experimental only: AI detectors can produce false positives and false negatives. "
-    "These scores are not proof of authorship; do not use them alone for academic or "
-    "employment decisions."
-)
+st.set_page_config(page_title="AI Writing Checker", page_icon="🔍", layout="wide")
+st.title("AI Writing Checker")
+st.caption("A Turnitin-style AI writing check. Detection runs on this app's own server; your document "
+           "is not sent to any third-party AI service and is not stored.")
 
 with st.sidebar:
-    threshold_percent = st.slider(
-        "Flag segments at or above",
-        min_value=10,
-        max_value=90,
-        value=50,
-        step=5,
-        format="%d%%",
-    )
-    chunk_words = st.number_input(
-        "Approximate words per segment",
-        min_value=100,
-        max_value=500,
-        value=DEFAULT_CHUNK_WORDS,
-        step=50,
-    )
+    st.header("Settings")
+    threshold = st.slider("Sentence flag threshold", 0.05, 0.99, float(SENTENCE_THRESHOLD), 0.01,
+                          help="The calibrated default keeps false positives on human writing low. "
+                               "Lower = catches more AI, but flags more human writing.")
+    st.divider()
+    st.caption(DISCLAIMER)
 
-threshold = threshold_percent / 100
+tab_file, tab_text = st.tabs(["Upload a document", "Paste text"])
+paragraphs, source, key = None, None, None
 
-uploaded_file = st.file_uploader(
-    "Choose a PDF, DOCX, or TXT document",
-    type=["pdf", "docx", "txt"],
-    help=f"Maximum size: {MAX_FILE_SIZE_MB} MB. Scanned PDFs without selectable text need OCR first.",
-    max_upload_size=MAX_FILE_SIZE_MB,
-)
+with tab_file:
+    up = st.file_uploader("PDF, DOCX or TXT", type=["pdf", "docx", "txt"], max_upload_size=MAX_FILE_SIZE_MB)
+    if up is not None and st.button("Check document", type="primary", key="go_file"):
+        content = up.getvalue()
+        try:
+            paragraphs = extract_uploaded_paragraphs(up.name, content)
+            source, key = up.name, hashlib.sha256(content).hexdigest()
+        except Exception as err:  # noqa: BLE001 - show any parser failure to the user
+            st.error(f"Could not read this document: {err}")
 
-if uploaded_file is None:
-    st.info("Select a PDF, DOCX, or TXT file to get started.")
-else:
-    if uploaded_file.size > MAX_FILE_SIZE_MB * 1024 * 1024:
-        st.error(f"The file is larger than the {MAX_FILE_SIZE_MB} MB limit.")
-        st.session_state.pop("analysis", None)
-        st.session_state.pop("analysis_fingerprint", None)
-    else:
-        file_content = uploaded_file.getvalue()
-        fingerprint = hashlib.sha256(file_content).hexdigest()
+with tab_text:
+    pasted = st.text_area("Paste text (separate paragraphs with a blank line)", height=260)
+    st.caption(f"{len(pasted.split())} words · at least {MIN_QUALIFYING_WORDS} needed for a score")
+    if st.button("Check text", type="primary", key="go_text") and pasted.strip():
+        paragraphs, source = _txt_paragraphs(pasted), "Pasted text"
+        key = hashlib.sha256(pasted.encode()).hexdigest()
 
-        if st.session_state.get("analysis_fingerprint") != fingerprint:
-            st.session_state.pop("analysis", None)
+if paragraphs is not None:
+    with st.spinner("Loading the detector (the first run downloads a 1.7 GB model)..."):
+        detector = get_detector()
+    bar = st.progress(0.0, text="Scoring...")
+    report = analyze_paragraphs(paragraphs, detector, source, threshold=threshold,
+                                progress=lambda d, t: bar.progress(d / t, text=f"Scoring window {d} of {t}"))
+    bar.empty()
+    st.session_state["report"] = report
 
-        st.caption(f"Selected: {uploaded_file.name} ({uploaded_file.size / 1024:.1f} KB)")
-        if st.button("Analyze document", type="primary"):
-            extracted_text: str | None
-            try:
-                extracted_text = extract_uploaded_text(uploaded_file.name, file_content)
-            except (ImportError, OSError, ValueError) as error:
-                st.error(f"Could not read this document: {error}")
-                extracted_text = None
+report: Report | None = st.session_state.get("report")
+if report is not None:
+    # Re-apply the threshold live, without re-running the models.
+    if report.threshold != threshold:
+        for s in report.sentences:
+            s.flagged = s.ai_prob is not None and s.ai_prob >= threshold
+        report.flagged_words = sum(s.words for s in report.sentences if s.flagged)
+        report.ai_percent = 100 * report.flagged_words / report.qualifying_words if report.qualifying_words else 0
+        report.threshold = threshold
 
-            if extracted_text is not None:
-                chunks = chunk_text(extracted_text, int(chunk_words))
-                if not extracted_text.strip():
-                    if uploaded_file.name.lower().endswith(".pdf"):
-                        st.warning(
-                            "No selectable text was found. If this is a scanned PDF, "
-                            "run OCR before analysis."
-                        )
-                    else:
-                        st.warning("No text could be extracted from this document.")
-                    st.session_state.pop("analysis", None)
-                elif not chunks:
-                    st.warning("No analyzable text was found in this document.")
-                    st.session_state.pop("analysis", None)
-                else:
-                    st.info(f"Found {len(chunks)} text segments. The first run downloads the model.")
-                    with st.spinner("Loading the local AI-detection model..."):
-                        detector = load_detector(MODEL_NAME)
-                    with st.spinner(f"Analyzing {len(chunks)} segments..."):
-                        results = score_chunks(chunks, detector)
-                    st.session_state["analysis"] = {
-                        "filename": uploaded_file.name,
-                        "results": results,
-                        "chunk_words": int(chunk_words),
-                    }
-                    st.session_state["analysis_fingerprint"] = fingerprint
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("AI writing score", report.display_score)
+    c2.metric("Exact share flagged", f"{report.ai_percent:.1f}%")
+    c3.metric("Qualifying words", report.qualifying_words)
+    c4.metric("Time", f"{report.seconds:.0f}s")
 
-        analysis = st.session_state.get("analysis")
-        if analysis and st.session_state.get("analysis_fingerprint") == fingerprint:
-            show_report(
-                analysis["filename"],
-                analysis["results"],
-                threshold,
-                analysis["chunk_words"],
-            )
+    page = render_html(report)
+    components.html(page, height=900, scrolling=True)
+
+    d1, d2 = st.columns(2)
+    stem = Path(report.source).stem.replace(" ", "_")
+    d1.download_button("Download HTML report", page.encode("utf-8"), f"{stem}_ai_report.html", "text/html",
+                       width="stretch")
+    d2.download_button("Download sentence CSV", sentence_csv(report), f"{stem}_sentences.csv", "text/csv",
+                       width="stretch")
 
 st.divider()
 st.caption("Made by Namith Chandrashekar")
