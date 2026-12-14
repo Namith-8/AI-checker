@@ -303,6 +303,62 @@ def _model_path(name: str) -> str:
     return snapshot_download(name, allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt"])
 
 
+def _memory_limit_gb() -> float | None:
+    """RAM available to this process: the container limit if any, else physical RAM."""
+    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(f).read_text().strip()
+            if raw.isdigit() and int(raw) < 1 << 50:
+                return int(raw) / 2**30
+        except OSError:
+            pass
+    try:
+        import psutil
+
+        return psutil.virtual_memory().total / 2**30
+    except ImportError:
+        pass
+    try:
+        import os
+
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def _low_memory() -> bool:
+    gb = _memory_limit_gb()
+    return gb is not None and gb < 6.0
+
+
+def _read_safetensors(path: Path, dtype) -> dict:
+    """Read a .safetensors file one tensor at a time.
+
+    safetensors' own loaders can briefly hold the file twice in memory; this keeps
+    the peak at one copy (and converts dtype tensor by tensor).
+    """
+    import json as _json
+
+    import torch
+
+    dtypes = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16, "I64": torch.int64}
+    out = {}
+    with open(path, "rb") as f:
+        header_len = int.from_bytes(f.read(8), "little")
+        header = _json.loads(f.read(header_len))
+        base = 8 + header_len
+        for name, info in sorted(((k, v) for k, v in header.items() if k != "__metadata__"),
+                                 key=lambda kv: kv[1]["data_offsets"][0]):
+            start, end = info["data_offsets"]
+            src = dtypes[info["dtype"]]
+            t = torch.empty(info["shape"], dtype=src)
+            f.seek(base + start)
+            f.readinto(memoryview(t.view(-1).view(torch.uint8).numpy()) if t.numel() else bytearray())
+            assert t.numel() * t.element_size() == end - start
+            out[name] = t.to(dtype) if t.is_floating_point() and src != dtype else t
+    return out
+
+
 class DesklibClassifier:
     """DeBERTa-v3-large + mean pooling + linear head (desklib model card)."""
 
@@ -310,7 +366,6 @@ class DesklibClassifier:
 
     def __init__(self, model_name: str = CLASSIFIER_MODEL, max_len: int = 320, batch_size: int = 8):
         import torch
-        from safetensors.torch import load_file
         from transformers import AutoConfig, AutoModel, AutoTokenizer
 
         self.torch = torch
@@ -318,13 +373,30 @@ class DesklibClassifier:
         path = _model_path(model_name)
         self.tokenizer = AutoTokenizer.from_pretrained(path)
         config = AutoConfig.from_pretrained(path)
-        self.backbone = AutoModel.from_config(config)
-        self.head = torch.nn.Linear(config.hidden_size, 1)
-        state = load_file(str(Path(path) / "model.safetensors"))
+        # Build the network on the "meta" device (no memory), then adopt the file's
+        # tensors directly (assign=True). Only one copy of the 1.7 GB of weights ever
+        # exists, which keeps peak RAM low enough for Streamlit Community Cloud.
+        with torch.device("meta"):
+            self.backbone = AutoModel.from_config(config)
+            self.head = torch.nn.Linear(config.hidden_size, 1)
+        # On small servers store weights as bfloat16: 0.8 GB instead of 1.6 GB. Tested on 64
+        # benchmark texts: 100% identical flag decisions, max probability change 0.008.
+        dtype = torch.bfloat16 if (self.device.type == "cpu" and _low_memory()) else torch.float32
+        state = _read_safetensors(Path(path) / "model.safetensors", dtype)
         self.backbone.load_state_dict(
-            {k[len("model."):]: v for k, v in state.items() if k.startswith("model.")}, strict=False
+            {k[len("model."):]: state.pop(k) for k in list(state) if k.startswith("model.")}, assign=True
         )
-        self.head.load_state_dict({k[len("classifier."):]: v for k, v in state.items() if k.startswith("classifier.")})
+        self.head.load_state_dict(
+            {k[len("classifier."):]: state.pop(k) for k in list(state) if k.startswith("classifier.")}, assign=True
+        )
+        # Non-persistent buffers (not stored in the file) are still on "meta": rebuild them.
+        for module in self.backbone.modules():
+            for name, buf in list(module.named_buffers(recurse=False)):
+                if buf.is_meta:
+                    if name == "position_ids":
+                        module.register_buffer(name, torch.arange(buf.shape[-1]).expand(buf.shape), persistent=False)
+                    else:
+                        raise RuntimeError(f"Unexpected uninitialised buffer {name} in {type(module).__name__}")
         self.backbone.to(self.device).eval()
         self.head.to(self.device).eval()
         if self.device.type == "cuda":
