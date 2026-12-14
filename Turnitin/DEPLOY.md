@@ -1,18 +1,22 @@
 # Deploying the AI Writing Checker
 
-## Streamlit Community Cloud (current)
+## Streamlit Community Cloud
 Merging into the branch your app watches (normally `main`) redeploys it automatically.
-Streamlit Cloud has under 6 GB of memory, so the app runs **classifier-only mode** there
-(its own calibrated threshold). That is accurate but less robust to brand-new AI models
-than the full ensemble.
+The model needs about 2 GB of RAM. The first start after a deploy downloads it
+(1.7 GB, a few minutes), and later visits reuse it.
 
-## Hugging Face Spaces (recommended for full accuracy, free)
-The free CPU tier has 16 GB of RAM, so the full classifier + Binoculars ensemble runs.
+## Docker / Hugging Face Spaces (optional)
+Use this if you want more memory or a container image. The `Dockerfile` downloads the
+model at build time, so visitors never wait for it.
 
-1. Create a Space at https://huggingface.co/new-space, SDK **Docker**, template **Blank**, hardware **CPU basic (free)**.
-2. Upload (or `git push`) these files from this folder to the Space:
-   `Dockerfile`, `requirements.txt`, `ai_check.py`, `report_html.py`, `web_app.py`
-3. Replace the Space's `README.md` header with:
+```bash
+docker build -t ai-checker .
+docker run -p 7860:7860 ai-checker      # then open http://localhost:7860
+```
+
+For a free Hugging Face Space: create a Space with SDK **Docker**, upload `Dockerfile`,
+`requirements.txt`, `ai_check.py`, `report_html.py` and `web_app.py`, and put this
+header at the top of the Space's `README.md`:
 
 ```yaml
 ---
@@ -22,9 +26,5 @@ colorFrom: blue
 colorTo: indigo
 sdk: docker
 app_port: 7860
-pinned: false
 ---
 ```
-
-The first build takes ~10 minutes (it downloads ~3.5 GB of models into the image).
-A 2,500-word essay then takes roughly 2-4 minutes on the free CPU.

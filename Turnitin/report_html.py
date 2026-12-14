@@ -110,7 +110,7 @@ def render_html(report: Report, title: str | None = None) -> str:
   <details><summary>How this score is calculated</summary>
   <p>Only qualifying text (long-form prose) is checked; title pages, headings, lists, tables and the reference list are excluded.
   The prose is scored in overlapping windows of about 150 words by a DeBERTa-v3 classifier trained on academic writing,
-  combined with the zero-shot Binoculars perplexity test. Each sentence gets the average probability of the windows that cover it,
+  re-calibrated on 2026 benchmark data. Each sentence gets the average probability of the windows that cover it,
   and is flagged at {report.threshold:.0%} or above. The score is the share of qualifying words in flagged sentences.
   As in Turnitin, scores of 1-{LOW_SCORE_CUTOFF - 1}% are shown as *% because false positives are most likely there.</p></details>
   <p>{e(DISCLAIMER)}</p>

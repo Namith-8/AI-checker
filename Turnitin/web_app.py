@@ -11,17 +11,14 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from ai_check import (
-    CLF_ONLY_THRESHOLD,
     DISCLAIMER,
     MIN_QUALIFYING_WORDS,
     SENTENCE_THRESHOLD,
-    FULL_MODE_MIN_GB,
-    EnsembleDetector,
+    CalibratedDetector,
     Report,
     _txt_paragraphs,
     analyze_paragraphs,
     extract_uploaded_paragraphs,
-    full_mode_supported,
 )
 from report_html import render_html
 
@@ -29,8 +26,8 @@ MAX_FILE_SIZE_MB = 20
 
 
 @st.cache_resource(show_spinner=False)
-def get_detector(use_binoculars: bool) -> EnsembleDetector:
-    return EnsembleDetector(use_binoculars)
+def get_detector() -> CalibratedDetector:
+    return CalibratedDetector()
 
 
 def _csv_safe(text: str) -> str:
@@ -49,20 +46,13 @@ def sentence_csv(report: Report) -> bytes:
 
 st.set_page_config(page_title="AI Writing Checker", page_icon="🔍", layout="wide")
 st.title("AI Writing Checker")
-st.caption("A Turnitin-style AI writing check that runs entirely on this computer. Nothing is uploaded anywhere.")
+st.caption("A Turnitin-style AI writing check. Detection runs on this app's own server; your document "
+           "is not sent to any third-party AI service and is not stored.")
 
 with st.sidebar:
     st.header("Settings")
-    full_ok = full_mode_supported()
-    use_bino = st.toggle("Binoculars zero-shot detector", value=full_ok, disabled=not full_ok,
-                         help="Adds a perplexity-based detector that generalizes to new AI models. "
-                              "Turn off for ~40% faster checks.")
-    if not full_ok:
-        st.caption(f"This server has under {FULL_MODE_MIN_GB:.0f} GB of memory, so the faster "
-                   "classifier-only mode is used.")
-    default_thr = float(SENTENCE_THRESHOLD if use_bino else CLF_ONLY_THRESHOLD)
-    threshold = st.slider("Sentence flag threshold", 0.05, 0.99, default_thr, 0.01, key=f"thr_{use_bino}",
-                          help="Calibrated default keeps false positives on human text near 1%. "
+    threshold = st.slider("Sentence flag threshold", 0.05, 0.99, float(SENTENCE_THRESHOLD), 0.01,
+                          help="The calibrated default keeps false positives on human writing low. "
                                "Lower = catches more AI, but flags more human writing.")
     st.divider()
     st.caption(DISCLAIMER)
@@ -88,8 +78,8 @@ with tab_text:
         key = hashlib.sha256(pasted.encode()).hexdigest()
 
 if paragraphs is not None:
-    with st.spinner("Loading detectors (the first run downloads the models, up to ~3.5 GB)..."):
-        detector = get_detector(use_bino)
+    with st.spinner("Loading the detector (the first run downloads a 1.7 GB model)..."):
+        detector = get_detector()
     bar = st.progress(0.0, text="Scoring...")
     report = analyze_paragraphs(paragraphs, detector, source, threshold=threshold,
                                 progress=lambda d, t: bar.progress(d / t, text=f"Scoring window {d} of {t}"))

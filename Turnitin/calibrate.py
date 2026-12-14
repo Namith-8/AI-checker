@@ -10,13 +10,13 @@ Data (downloaded via the Hugging Face datasets-server API, ~2,000 samples):
     public-domain literature and PubMed papers by non-native English authors,
     plus 2026 AI text (Claude Opus 5, Claude Haiku 4.5, GPT-4.1, gpt-oss, Qwen).
 
-Paste the printed constants into ai_check.py.
+Paste the printed constants into ai_check.py. Choose SENTENCE_THRESHOLD from the
+trade-off table (and a document-level test): higher = fewer false accusations.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 import urllib.request
 from collections import defaultdict
@@ -132,7 +132,7 @@ def main() -> None:
     ap.add_argument("--baseline", action="store_true")
     args = ap.parse_args()
 
-    import ai_check
+    import ai_check  # noqa: E402 - heavy import, only when running
 
     data = load_benchmark()
     texts = [d["text"] for d in data]
@@ -143,12 +143,8 @@ def main() -> None:
     clf = ai_check.DesklibClassifier()
     s_clf = cached_scores("classifier", texts, clf.logits)
     del clf
-    bino = ai_check.Binoculars()
-    s_bino = cached_scores("binoculars", texts, bino.scores)
-    del bino
 
     if args.baseline:
-        import torch
         from transformers import pipeline
 
         pipe = pipeline("text-classification", model="Hello-SimpleAI/chatgpt-detector-roberta", device=-1)
@@ -163,37 +159,28 @@ def main() -> None:
 
     print()
     report("desklib academic (logit)", y, s_clf, groups)
-    report("Binoculars (-score)", y, -s_bino, groups)
+    raw = 1 / (1 + np.exp(-s_clf))
+    print(f"  uncalibrated, at its own 0.5 cut-off: FPR {np.mean(raw[y == 0] >= 0.5):.1%}  "
+          f"TPR {np.mean(raw[y == 1] >= 0.5):.1%}")
 
-    # Cross-validated ensemble (5 folds) so reported numbers are out-of-sample.
-    X = np.c_[s_clf, s_bino]
-    rng = np.random.default_rng(0)
-    folds = rng.integers(0, 5, len(y))
+    # Cross-validated calibration (5 folds) so reported numbers are out-of-sample.
+    X = s_clf[:, None]
+    folds = np.random.default_rng(0).integers(0, 5, len(y))
     oof = np.zeros(len(y))
     for k in range(5):
         tr, te = folds != k, folds == k
-        w = fit_logistic(X[tr], y[tr])
-        oof[te] = 1 / (1 + np.exp(-(w[0] + X[te] @ w[1:])))
-    report("ENSEMBLE (5-fold CV)", y, oof, groups)
+        wk = fit_logistic(X[tr], y[tr])
+        oof[te] = 1 / (1 + np.exp(-(wk[0] + X[te] @ wk[1:])))
+    w = fit_logistic(X, y)
 
-    constants = []
-    for label, cols, names in [("ENSEMBLE", [0, 1], ("ENSEMBLE_B0", "ENSEMBLE_B_CLF", "ENSEMBLE_B_BINO"),),
-                               ("CLASSIFIER ONLY", [0], ("CLF_ONLY_B0", "CLF_ONLY_B_CLF"))]:
-        Xm = X[:, cols]
-        oof = np.zeros(len(y))
-        for k in range(5):
-            tr, te = folds != k, folds == k
-            wk = fit_logistic(Xm[tr], y[tr])
-            oof[te] = 1 / (1 + np.exp(-(wk[0] + Xm[te] @ wk[1:])))
-        w = fit_logistic(Xm, y)
-        # Threshold: the out-of-sample 99th percentile of human scores (=> ~1% FPR per window).
-        thr = math.ceil(float(max(0.5, np.quantile(oof[y == 0], 0.99))) * 100) / 100
-        print(f"\n== {label}: per-group results at threshold {thr:.2f} (out-of-sample) ==")
-        per_group(y, oof, groups, thr)
-        print(f"  Overall: FPR {np.mean(oof[y == 0] >= thr):.1%}  TPR {np.mean(oof[y == 1] >= thr):.1%}")
-        constants += [f"{n} = {v:.4f}" for n, v in zip(names, w)]
-        constants.append(f"{'SENTENCE_THRESHOLD' if label == 'ENSEMBLE' else 'CLF_ONLY_THRESHOLD'} = {thr:.2f}")
-    print("\nPaste into ai_check.py:\n" + "\n".join(constants))
+    print("\nPer-window trade-off (out-of-sample, ~170-word passages):")
+    print("  threshold   false positives (human)   detected (AI)")
+    for thr in (0.5, 0.6, 0.7, 0.8, 0.85, 0.9):
+        print(f"  {thr:9.2f}   {np.mean(oof[y == 0] >= thr):22.1%}   {np.mean(oof[y == 1] >= thr):12.1%}")
+    thr = ai_check.SENTENCE_THRESHOLD
+    print(f"\nPer-group results at the current SENTENCE_THRESHOLD = {thr:.2f}:")
+    per_group(y, oof, groups, thr)
+    print(f"\nPaste into ai_check.py:\nCALIB_B0 = {w[0]:.4f}\nCALIB_B1 = {w[1]:.4f}")
 
 
 if __name__ == "__main__":

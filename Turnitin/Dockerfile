@@ -1,4 +1,4 @@
-# Hugging Face Spaces (Docker SDK, free CPU tier: 16 GB RAM) - runs the full ensemble.
+# Container image (e.g. Hugging Face Spaces, Docker SDK, free CPU tier).
 FROM python:3.12-slim
 
 RUN useradd -m -u 1000 user
@@ -12,10 +12,9 @@ RUN pip install --no-cache-dir --user torch --index-url https://download.pytorch
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir --user -r requirements.txt
 
-# Download the models at build time so the first visitor doesn't wait for them.
+# Download the model at build time so the first visitor doesn't wait for it.
 RUN python -c "from huggingface_hub import snapshot_download as d; \
-[d(m, allow_patterns=['*.json','*.safetensors','*.model','*.txt']) for m in \
-('desklib/ai-text-detector-academic-v1.01','Qwen/Qwen2.5-0.5B','Qwen/Qwen2.5-0.5B-Instruct')]"
+d('desklib/ai-text-detector-academic-v1.01', allow_patterns=['*.json','*.safetensors','*.model','*.txt'])"
 
 COPY --chown=user ai_check.py report_html.py web_app.py ./
 EXPOSE 7860

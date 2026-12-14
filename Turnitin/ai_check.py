@@ -13,12 +13,9 @@ How it works (modelled on Turnitin's published description of its AI checker):
    Like Turnitin, scores of 1-19% are shown as "*%" (low-confidence zone) and
    documents under 300 qualifying words get no reliable score.
 
-Detectors (ensembled, weights calibrated on 2026 benchmark data, see
-calibrate.py):
-  * desklib/ai-text-detector-academic-v1.01  - DeBERTa-v3-large classifier
-    fine-tuned for academic writing.
-  * Binoculars (Hans et al., 2024) with Qwen2.5-0.5B / -Instruct - a
-    zero-shot perplexity method that generalizes to unseen AI models.
+Detector: desklib/ai-text-detector-academic-v1.01, a DeBERTa-v3-large classifier
+fine-tuned for academic writing, with its output re-calibrated on 2026 benchmark
+data (Claude, GPT-5.2, Gemini 3 and other modern models; see calibrate.py).
 
 Usage:
     python ai_check.py essay.docx
@@ -59,21 +56,14 @@ LOW_SCORE_CUTOFF = 20           # Turnitin shows 1-19% as "*%"
 WINDOW_WORDS = 150              # target words per scoring window
 WINDOW_MAX_SENTENCES = 12
 WINDOW_STRIDE = 2               # a new window starts every N sentences
-SENTENCE_THRESHOLD = 0.50       # flag a sentence when ensemble P(AI) >= this
+SENTENCE_THRESHOLD = 0.85       # flag a sentence when calibrated P(AI) >= this (see calibrate.py)
 
 CLASSIFIER_MODEL = "desklib/ai-text-detector-academic-v1.01"
-OBSERVER_MODEL = "Qwen/Qwen2.5-0.5B"
-PERFORMER_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
-# Logistic ensemble: P(AI) = sigmoid(B0 + B_CLF * classifier_logit + B_BINO * binoculars)
-# Fitted by calibrate.py on held-out benchmark windows.
-ENSEMBLE_B0 = 0.0
-ENSEMBLE_B_CLF = 1.0
-ENSEMBLE_B_BINO = 0.0
-# Classifier-only mode (--no-binoculars) has its own calibration.
-CLF_ONLY_B0 = 0.0
-CLF_ONLY_B_CLF = 1.0
-CLF_ONLY_THRESHOLD = 0.50
+# Calibration of the classifier logit, fitted by calibrate.py on ~2,000 labelled
+# 2026 benchmark texts (5-fold cross-validated).
+CALIB_B0 = -4.6090
+CALIB_B1 = 0.6841
 
 
 # ============================================================================
@@ -360,57 +350,6 @@ class DesklibClassifier:
         return out
 
 
-class Binoculars:
-    """Binoculars score = log-perplexity / cross-perplexity (Hans et al., 2024).
-
-    Low scores mean "more predictable than the models expected" -> AI-like.
-    Zero-shot: no training on any detector dataset, so it generalizes to new LLMs.
-    """
-
-    name = "binoculars"
-
-    def __init__(self, observer: str = OBSERVER_MODEL, performer: str = PERFORMER_MODEL,
-                 max_len: int = 320, batch_size: int = 8):
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        self.torch = torch
-        self.device = _pick_device(torch)
-        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self.tokenizer = AutoTokenizer.from_pretrained(_model_path(observer))
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.tokenizer.padding_side = "right"
-        self.observer = AutoModelForCausalLM.from_pretrained(_model_path(observer), dtype=dtype).to(self.device).eval()
-        self.performer = AutoModelForCausalLM.from_pretrained(_model_path(performer), dtype=dtype).to(self.device).eval()
-        self.max_len = max_len
-        self.batch_size = batch_size
-
-    def scores(self, texts: Sequence[str]) -> list[float]:
-        torch = self.torch
-        F = torch.nn.functional
-        order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-        out = [0.0] * len(texts)
-        with torch.inference_mode():
-            for s in range(0, len(order), self.batch_size):
-                idx = order[s:s + self.batch_size]
-                enc = self.tokenizer([texts[i] for i in idx], padding=True, truncation=True,
-                                     max_length=self.max_len, return_tensors="pt").to(self.device)
-                obs = self.observer(**enc).logits[:, :-1].float()
-                perf = self.performer(**enc).logits[:, :-1].float()
-                target = enc["input_ids"][:, 1:]
-                mask = enc["attention_mask"][:, 1:].float()
-                # log-perplexity of the text under the performer
-                nll = F.cross_entropy(perf.transpose(1, 2), target, reduction="none")
-                ppl = (nll * mask).sum(1) / mask.sum(1).clamp(min=1)
-                # cross-perplexity: observer's distribution scored by the performer
-                x = -(F.softmax(obs, -1) * F.log_softmax(perf, -1)).sum(-1)
-                xppl = (x * mask).sum(1) / mask.sum(1).clamp(min=1)
-                for i, v in zip(idx, (ppl / xppl).tolist()):
-                    out[i] = float(v)
-        return out
-
-
 class Detector(Protocol):
     def probabilities(self, texts: Sequence[str], progress: Callable[[int, int], None] | None = None) -> list[float]: ...
 
@@ -419,74 +358,33 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, x))))
 
 
-class EnsembleDetector:
-    """Calibrated logistic combination of the classifier and Binoculars."""
+class CalibratedDetector:
+    """The classifier with a calibrated probability: P(AI) = sigmoid(B0 + B1 * logit).
 
-    def __init__(self, use_binoculars: bool = True):
+    The raw model is badly over-confident on formal human writing (at its own 0.5
+    cut-off it flagged 62% of human arXiv/Wikipedia/PubMed texts in our benchmark),
+    so its logit is re-mapped with constants fitted by calibrate.py.
+    """
+
+    threshold = SENTENCE_THRESHOLD
+
+    def __init__(self):
         self.classifier = DesklibClassifier()
-        self.binoculars = Binoculars() if use_binoculars else None
-        # Each mode has its own calibrated threshold.
-        self.threshold = SENTENCE_THRESHOLD if self.binoculars else CLF_ONLY_THRESHOLD
 
     def probabilities(self, texts: Sequence[str], progress: Callable[[int, int], None] | None = None,
                       chunk: int = 16) -> list[float]:
         probs: list[float] = []
         for s in range(0, len(texts), chunk):
-            part = list(texts[s:s + chunk])
-            clf = self.classifier.logits(part)
-            if self.binoculars:
-                bino = self.binoculars.scores(part)
-                probs += [_sigmoid(ENSEMBLE_B0 + ENSEMBLE_B_CLF * c + ENSEMBLE_B_BINO * b) for c, b in zip(clf, bino)]
-            else:
-                probs += [_sigmoid(CLF_ONLY_B0 + CLF_ONLY_B_CLF * c) for c in clf]
+            logits = self.classifier.logits(list(texts[s:s + chunk]))
+            probs += [_sigmoid(CALIB_B0 + CALIB_B1 * z) for z in logits]
             if progress:
                 progress(min(s + chunk, len(texts)), len(texts))
         return probs
 
 
-FULL_MODE_MIN_GB = 6.0   # classifier (~2 GB) + Binoculars (~2 GB) + headroom
-
-
-def available_memory_gb() -> float | None:
-    """Memory this process may use: the container limit if any, else physical RAM."""
-    for f in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            raw = Path(f).read_text().strip()
-            if raw.isdigit() and int(raw) < 1 << 50:
-                return int(raw) / 2**30
-        except OSError:
-            pass
-    try:
-        import os
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-    except (AttributeError, ValueError, OSError):
-        pass
-    try:  # Windows
-        import ctypes
-
-        class MemStatus(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
-                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-        m = MemStatus()
-        m.dwLength = ctypes.sizeof(MemStatus)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
-            return m.ullTotalPhys / 2**30
-    except Exception:  # noqa: BLE001
-        pass
-    return None
-
-
-def full_mode_supported() -> bool:
-    gb = available_memory_gb()
-    return gb is None or gb >= FULL_MODE_MIN_GB
-
-
-@lru_cache(maxsize=2)
-def load_detector(use_binoculars: bool = True) -> EnsembleDetector:
-    return EnsembleDetector(use_binoculars)
+@lru_cache(maxsize=1)
+def load_detector() -> CalibratedDetector:
+    return CalibratedDetector()
 
 
 # ============================================================================
@@ -668,7 +566,6 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("file", type=Path, help="Path to a .pdf, .docx or .txt file")
     ap.add_argument("--threshold", type=float, default=None,
                     help="Flag a sentence when P(AI) >= this (default: the calibrated value)")
-    ap.add_argument("--no-binoculars", action="store_true", help="Classifier only (faster, less robust)")
     ap.add_argument("--json", action="store_true", help="Print the full result as JSON")
     ap.add_argument("--html", type=Path, help="Also write a highlighted HTML report here")
     ap.add_argument("-v", "--verbose", action="store_true", help="Show every sentence, not only flagged ones")
@@ -686,11 +583,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not read the file: {e}", file=sys.stderr)
         return 2
 
-    print("Loading detectors (first run downloads ~3.5 GB of models)...", file=sys.stderr)
-    use_bino = not args.no_binoculars and full_mode_supported()
-    if not args.no_binoculars and not use_bino:
-        print(f"Less than {FULL_MODE_MIN_GB:.0f} GB of memory: using classifier-only mode.", file=sys.stderr)
-    detector = load_detector(use_bino)
+    print("Loading detectors (first run downloads the 1.7 GB model)...", file=sys.stderr)
+    detector = load_detector()
 
     def progress(done: int, total: int) -> None:
         if not args.json:
