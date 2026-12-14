@@ -55,7 +55,7 @@ MIN_QUALIFYING_WORDS = 300      # Turnitin will not score documents below this
 LOW_SCORE_CUTOFF = 20           # Turnitin shows 1-19% as "*%"
 WINDOW_WORDS = 150              # target words per scoring window
 WINDOW_MAX_SENTENCES = 12
-WINDOW_STRIDE = 2               # a new window starts every N sentences
+WINDOW_STRIDE = 4               # a new window starts every N sentences (~2 windows per sentence)
 SENTENCE_THRESHOLD = 0.85       # flag a sentence when calibrated P(AI) >= this (see calibrate.py)
 
 CLASSIFIER_MODEL = "desklib/ai-text-detector-academic-v1.01"

@@ -37,7 +37,7 @@ flowchart LR
 |---|---|---|
 | Qualifying text | Excludes headings, title pages, tables, lists, captions and the reference list | Turnitin scores only long-form prose, and non-prose distorts detectors |
 | Sentence splitting | Handles citations and abbreviations such as `(Pascoe et al., 2024, p. 3)`, `e.g.`, `Dr.` | Naive splitting breaks academic sentences apart |
-| Sliding windows | Scores windows of about 150 words, starting every 2 sentences | Gives each sentence context, and mixed human/AI documents are localized |
+| Sliding windows | Scores windows of about 150 words, starting every 4 sentences | Gives each sentence context, and mixed human/AI documents are localized |
 | Calibration | Re-maps the model's raw output with constants fitted on labelled 2026 data | The raw model is badly over-confident on formal human writing |
 | Reporting | Shows 1–19% as `*%` and requires 300+ words, as Turnitin does | Low scores and short texts are where false positives concentrate |
 
