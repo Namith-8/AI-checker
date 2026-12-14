@@ -41,10 +41,16 @@ flowchart LR
 | Calibration | Re-maps the model's raw output with constants fitted on labelled 2026 data | The raw model is badly over-confident on formal human writing |
 | Reporting | Shows 1–19% as `*%` and requires 300+ words, as Turnitin does | Low scores and short texts are where false positives concentrate |
 
-### Detector
-**[desklib/ai-text-detector-academic-v1.01](https://huggingface.co/desklib/ai-text-detector-academic-v1.01)**:
-DeBERTa-v3-large with mean pooling, fine-tuned on academic writing. The general-domain
-version of this model leads the [RAID benchmark](https://raid-bench.xyz/leaderboard).
+### Detectors
+The app has two modes. Both are re-calibrated with the same method.
+
+- **Fast (default):** [fakespot-ai/roberta-base-ai-text-detection-v1](https://huggingface.co/fakespot-ai/roberta-base-ai-text-detection-v1),
+  a RoBERTa-base model with 125M parameters. It checks a 2,000-word essay in about 20 seconds
+  on 2 CPU cores.
+- **Thorough:** [desklib/ai-text-detector-academic-v1.01](https://huggingface.co/desklib/ai-text-detector-academic-v1.01),
+  a DeBERTa-v3-large model fine-tuned on academic writing. The general-domain version of this
+  model leads the [RAID benchmark](https://raid-bench.xyz/leaderboard). It is about 5× slower,
+  and more accurate on borderline text.
 
 I also tested *Binoculars* (Hans et al., 2024), a zero-shot perplexity method, using small
 Qwen2.5-0.5B models. On CPU it took about 7.7 s per passage, and in a small sample it showed
@@ -60,10 +66,13 @@ and [textsightai/ai-text-detection-benchmark-2026](https://huggingface.co/datase
 
 | | Human text wrongly flagged | AI text detected |
 |---|---|---|
-| Raw model at its default 0.5 cut-off | **62.1%** | 99.4% |
-| **Calibrated, at the 0.85 threshold used here** | **2.2%** | **52.2%** |
+| Thorough model, raw, at its default 0.5 cut-off | **62.1%** | 99.4% |
+| **Thorough, calibrated, at threshold 0.85** | **2.2%** | **52.2%** |
+| **Fast, calibrated, at threshold 0.80** | **1.0%** | **33.6%** |
 
-AUROC is 0.946. False positives by type of human writing, at the 0.85 threshold:
+AUROC is 0.946 for Thorough and 0.859 for Fast. At a matched 1% false-positive rate, the two
+detect almost the same share of AI text (35.5% vs 33.8%), so Fast is the default.
+False positives for the Thorough model, by type of human writing, at the 0.85 threshold:
 
 | Human writing | Wrongly flagged |
 |---|---|
@@ -98,8 +107,8 @@ python ai_check.py essay.docx --json             # machine-readable output
 python -m unittest test_ai_check
 ```
 
-The first run downloads the model (1.7 GB), and it needs about 2 GB of RAM. A 2,500-word essay
-takes about 1–2 minutes on a laptop CPU. On an NVIDIA GPU, install the CUDA build of PyTorch
+The first run downloads the model (0.5 GB for Fast, 1.7 GB for Thorough). A 2,000-word essay
+takes about 20 seconds in Fast mode, or add `--thorough` for the larger model. On an NVIDIA GPU, install the CUDA build of PyTorch
 for a 10–20× speed-up.
 
 To re-measure accuracy or refit the calibration: `python calibrate.py --baseline`.

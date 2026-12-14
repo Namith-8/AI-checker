@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 
 # Download the model at build time so the first visitor doesn't wait for it.
 RUN python -c "from huggingface_hub import snapshot_download as d; \
-d('desklib/ai-text-detector-academic-v1.01', allow_patterns=['*.json','*.safetensors','*.model','*.txt'])"
+[d(m, allow_patterns=['*.json','*.safetensors','*.model','*.txt']) for m in ('fakespot-ai/roberta-base-ai-text-detection-v1', 'desklib/ai-text-detector-academic-v1.01')]"
 
 COPY --chown=user ai_check.py report_html.py web_app.py ./
 EXPOSE 7860
